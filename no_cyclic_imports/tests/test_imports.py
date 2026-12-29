@@ -3,6 +3,7 @@
 
 import importlib
 import os
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
@@ -11,6 +12,7 @@ from parameterized import parameterized
 
 from .._imports import (
     ImportGraph,
+    PythonSourceNotFoundError,
     _initialize_stdlib_module_names,
     _stdlib_module_names,
     determine_path_of,
@@ -244,3 +246,84 @@ class ImportGraphTest(TestCase):
         ]
 
         self.assertEqual(actual_cycles, expected_cycles)
+
+
+class DeterminePathOfSysPathPrecedenceTest(TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.first = os.path.join(self._tmp.name, "first")
+        self.second = os.path.join(self._tmp.name, "second")
+        os.mkdir(self.first)
+        os.mkdir(self.second)
+
+        self._orig_sys_path = sys.path[:]
+        self.addCleanup(self._restore_sys_path)
+        sys.path[:] = [self.first, self.second]
+
+    def _restore_sys_path(self):
+        sys.path[:] = self._orig_sys_path
+
+    @staticmethod
+    def _make_package(root, *parts, init=True):
+        path = os.path.join(root, *parts)
+        os.makedirs(path, exist_ok=True)
+        if init:
+            with open(os.path.join(path, "__init__.py"), "w"):
+                pass
+        return path
+
+    @staticmethod
+    def _make_module(root, *parts):
+        path = os.path.join(root, *parts) + ".py"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w"):
+            pass
+        return path
+
+    def test_submodule_only_in_shadowed_package_is_not_found(self):
+        # "shadowed" is a regular package in the first sys.path entry, so the
+        # same-named package in the second entry is never imported, and
+        # neither is its submodule.
+        self._make_package(self.first, "shadowed")
+        self._make_package(self.second, "shadowed")
+        self._make_module(self.second, "shadowed", "sub")
+
+        with self.assertRaises(PythonSourceNotFoundError):
+            determine_path_of("shadowed.sub")
+
+    def test_submodule_in_first_package_wins_over_later_one(self):
+        self._make_package(self.first, "both")
+        expected = self._make_module(self.first, "both", "sub")
+        self._make_package(self.second, "both")
+        self._make_module(self.second, "both", "sub")
+
+        self.assertEqual(determine_path_of("both.sub"), expected)
+
+    def test_submodule_of_namespace_package_in_later_portion_is_found(self):
+        # Namespace packages span all matching directories on sys.path.
+        self._make_package(self.first, "nspkg", init=False)
+        self._make_package(self.second, "nspkg", init=False)
+        expected = self._make_module(self.second, "nspkg", "sub")
+
+        self.assertEqual(determine_path_of("nspkg.sub"), expected)
+
+    def test_regular_package_after_namespace_portion_wins(self):
+        self._make_package(self.first, "mixed", init=False)
+        self._make_module(self.first, "mixed", "only_ns")
+        self._make_package(self.second, "mixed")
+        expected = self._make_module(self.second, "mixed", "sub")
+
+        self.assertEqual(determine_path_of("mixed.sub"), expected)
+        with self.assertRaises(PythonSourceNotFoundError):
+            determine_path_of("mixed.only_ns")
+
+    def test_nested_submodule_respects_precedence(self):
+        self._make_package(self.first, "outer")
+        self._make_package(self.first, "outer", "inner")
+        self._make_package(self.second, "outer")
+        self._make_package(self.second, "outer", "inner")
+        self._make_module(self.second, "outer", "inner", "deep")
+
+        with self.assertRaises(PythonSourceNotFoundError):
+            determine_path_of("outer.inner.deep")
