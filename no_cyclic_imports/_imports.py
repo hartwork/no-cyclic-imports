@@ -47,6 +47,35 @@ class PythonSourceNotFoundError(Exception):
         )
 
 
+def _locate_portion(name: str, search_dirs: list[str]):
+    """
+    Find the first match for a single path component in the given directories.
+
+    Returns one of:
+    - ("module", path_to_py, None) for a plain module,
+    - ("package", path_to_init, [package_dir]) for a regular package,
+    - ("namespace", None, [portion_dirs...]) for a namespace package,
+    - None if nothing was found.
+    """
+    namespace_portions = []
+    for directory in search_dirs:
+        module_candidate_path = os.path.join(directory, name + ".py")
+        package_dir = os.path.join(directory, name)
+        package_candidate_path = os.path.join(package_dir, "__init__.py")
+
+        if os.path.exists(module_candidate_path):
+            return ("module", module_candidate_path, None)
+        if os.path.exists(package_candidate_path):
+            # A regular package wins over namespace portions seen earlier.
+            return ("package", package_candidate_path, [package_dir])
+        if os.path.isdir(package_dir):
+            namespace_portions.append(package_dir)
+
+    if namespace_portions:
+        return ("namespace", None, namespace_portions)
+    return None
+
+
 def determine_path_of(module_name: str, _breadcrumbs: list[str] | None = None) -> str:
     if _breadcrumbs is None:
         _breadcrumbs = []
@@ -54,21 +83,27 @@ def determine_path_of(module_name: str, _breadcrumbs: list[str] | None = None) -
 
     module_name_split = module_name.split(".")
 
-    for path in sys.path:
-        module_candidate_path = os.path.join(
-            path,
-            *(module_name_split[:-1]),
-            module_name_split[-1] + ".py",
-        )
-        if os.path.exists(module_candidate_path):
-            return module_candidate_path
+    # Resolve one path component at a time, so that the first sys.path entry
+    # providing a parent package decides where its submodules are looked up,
+    # just like Python's import machinery does.
+    search_dirs = list(sys.path)
+    for index, portion in enumerate(module_name_split):
+        located = _locate_portion(portion, search_dirs)
+        if located is None:
+            break
 
-        package_candidate_path = os.path.join(
-            path,
-            *(*module_name_split, "__init__.py"),
-        )
-        if os.path.exists(package_candidate_path):
-            return package_candidate_path
+        kind, source_path, child_dirs = located
+        is_last = index == len(module_name_split) - 1
+
+        if is_last:
+            if source_path is not None:
+                return source_path
+            break  # namespace package without a source file
+
+        if kind == "module":
+            break  # a plain module cannot contain submodules
+
+        search_dirs = child_dirs
 
     # Let's try to make the error about top-level packages
     if len(module_name_split) > 1:
